@@ -15,7 +15,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastPasteboardChangeCount = 0
     private var hotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
-    private var keyboardMonitor: Any?
     private var previousApplication: NSRunningApplication?
 
     static func main() {
@@ -42,7 +41,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         configureStatusItem()
         configurePopover()
-        installPickerKeyboardNavigation()
         installGlobalShortcut()
         beginClipboardMonitoring()
     }
@@ -51,7 +49,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pollTimer?.invalidate()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let eventHandler { RemoveEventHandler(eventHandler) }
-        if let keyboardMonitor { NSEvent.removeMonitor(keyboardMonitor) }
     }
 
     private func configureStatusItem() {
@@ -65,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func configurePopover() {
         pickerPanel = KeyablePanel(
-            contentRect: NSRect(x: 0, y: 0, width: 210, height: 445),
+            contentRect: NSRect(x: 0, y: 0, width: 220, height: 445),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -76,9 +73,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pickerPanel.backgroundColor = .windowBackgroundColor
         pickerPanel.hidesOnDeactivate = true
         pickerPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        pickerPanel.contentViewController = ClipboardPopoverController(store: store) { [weak self] in
+        pickerPanel.minSize = NSSize(width: 220, height: 445)
+        pickerPanel.maxSize = NSSize(width: 220, height: 445)
+        pickerPanel.setContentSize(NSSize(width: 220, height: 445))
+        let controller = ClipboardPopoverController(store: store) { [weak self] in
             self?.closePickerAndRestoreFocus()
         }
+        pickerPanel.onKeyDown = { [weak controller] event in
+            controller?.handlePickerKey(event) ?? false
+        }
+        pickerPanel.contentViewController = controller
     }
 
     @objc func togglePicker() {
@@ -92,7 +96,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         previousApplication = frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier
             ? nil
             : frontmost
-
         let pointer = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? NSRect(origin: .zero, size: NSScreen.main?.frame.size ?? .zero)
@@ -111,7 +114,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp.activate(ignoringOtherApps: true)
         pickerPanel.makeKeyAndOrderFront(nil)
-        (pickerPanel.contentViewController as? ClipboardPopoverController)?.focusForPresentation()
+        if let controller = pickerPanel.contentViewController as? ClipboardPopoverController {
+            controller.prepareForPresentation()
+            controller.focusForPresentation()
+        }
     }
 
     private func closePickerAndRestoreFocus() {
@@ -131,15 +137,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pollTimer = timer
         RunLoop.main.add(timer, forMode: .common)
-    }
-
-    private func installPickerKeyboardNavigation() {
-        keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.pickerPanel.isVisible,
-                  let controller = self.pickerPanel.contentViewController as? ClipboardPopoverController,
-                  controller.handlePickerKey(event) else { return event }
-            return nil
-        }
     }
 
     private func checkClipboard() {
@@ -184,8 +181,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @MainActor
 private final class KeyablePanel: NSPanel {
+    var onKeyDown: ((NSEvent) -> Bool)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, onKeyDown?(event) == true { return }
+        super.sendEvent(event)
+    }
 }
 
 private enum SquirrelIcon {
@@ -233,6 +237,7 @@ private final class ClipboardPopoverController: NSViewController, NSSearchFieldD
     private let contentStack = NSStackView()
     private let searchField = NSSearchField()
     private var rowStack: NSStackView?
+    private var historyScrollView: NSScrollView?
     private var countLabel: NSTextField?
     private var clipsObserver: AnyCancellable?
     private var selectedClipID: UUID?
@@ -252,6 +257,26 @@ private final class ClipboardPopoverController: NSViewController, NSSearchFieldD
     func focusForPresentation() {
         guard !showingSettings else { return }
         view.window?.makeFirstResponder(searchField)
+    }
+
+    func prepareForPresentation() {
+        guard !showingSettings else { return }
+        selectedClipID = visibleClips.first?.id
+        updateRows()
+        scrollHistoryToTop()
+    }
+
+    private func scrollHistoryToTop() {
+        guard let historyScrollView,
+              let documentView = historyScrollView.documentView else { return }
+        view.layoutSubtreeIfNeeded()
+        historyScrollView.layoutSubtreeIfNeeded()
+        documentView.layoutSubtreeIfNeeded()
+        let topY = documentView.isFlipped
+            ? 0
+            : max(0, documentView.bounds.height - historyScrollView.contentView.bounds.height)
+        historyScrollView.contentView.scroll(to: NSPoint(x: 0, y: topY))
+        historyScrollView.reflectScrolledClipView(historyScrollView.contentView)
     }
 
     func handlePickerKey(_ event: NSEvent) -> Bool {
@@ -287,6 +312,7 @@ private final class ClipboardPopoverController: NSViewController, NSSearchFieldD
         let next = min(max(current + offset, 0), clips.count - 1)
         selectedClipID = clips[next].id
         updateRows()
+        rowStack?.layoutSubtreeIfNeeded()
         if let button = rowStack?.views.compactMap({ $0 as? NSButton }).first(where: {
             $0.identifier?.rawValue == selectedClipID?.uuidString
         }) {
@@ -295,9 +321,9 @@ private final class ClipboardPopoverController: NSViewController, NSSearchFieldD
     }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 210, height: 445))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 445))
         contentStack.orientation = .vertical
-        contentStack.alignment = .leading
+        contentStack.alignment = .width
         contentStack.distribution = .fill
         contentStack.spacing = 6
         contentStack.translatesAutoresizingMaskIntoConstraints = false
@@ -371,6 +397,7 @@ private final class ClipboardPopoverController: NSViewController, NSSearchFieldD
             rows.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
         ])
         contentStack.addArrangedSubview(scroll)
+        historyScrollView = scroll
         rowStack = rows
         updateRows()
 
